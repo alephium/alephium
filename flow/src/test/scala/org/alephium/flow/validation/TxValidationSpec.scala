@@ -343,6 +343,24 @@ class TxValidationSpec extends AlephiumFlowSpec with NoIndexModelGeneratorsLike 
     invalidTx.fail(InvalidNetworkId)
   }
 
+  it should "check txs without inputs" in new Fixture {
+    val tx       = transactionGen().sample.get
+    val noInputs = tx.inputs(AVector.empty)
+
+    {
+      info("a non-coinbase tx must have inputs")
+      implicit val validator: TxValidator[Unit] = checkNonCoinbaseInputs(_, isCoinbase = false)
+      tx.pass()
+      noInputs.fail(NoInputs)
+    }
+
+    {
+      info("a coinbase tx can have no inputs")
+      implicit val validator: TxValidator[Unit] = checkNonCoinbaseInputs(_, isCoinbase = true)
+      noInputs.pass()
+    }
+  }
+
   it should "check too many inputs" in new Fixture {
     val tx    = transactionGen().sample.get
     val input = tx.unsigned.inputs.head
@@ -1458,7 +1476,20 @@ class TxValidationSpec extends AlephiumFlowSpec with NoIndexModelGeneratorsLike 
     val invalidExecutionTx     = tx.updateUnsigned(_.copy(scriptOpt = Some(invalidExecutionScript)))
     invalidExecutionTx.fail(InvalidScriptExecutionFlag)
 
-    invalidExecutionTx.copy(scriptExecutionOk = false).pass()
+    info("non-payable failed script: no generated outputs are expected")
+    val nonPayableFailScript = Compiler
+      .compileTxScript(
+        s"""
+           |@using(preapprovedAssets = false)
+           |TxScript Main {
+           |  assert!(1 == 2, 0)
+           |}
+           |""".stripMargin
+      )
+      .rightValue
+    val nonPayableFailTx = tx.updateUnsigned(_.copy(scriptOpt = Some(nonPayableFailScript)))
+    nonPayableFailTx.fail(InvalidScriptExecutionFlag)
+    nonPayableFailTx.copy(scriptExecutionOk = false).pass()
   }
 
   it should "check script execution flag, inter group" in new ScriptFixture {

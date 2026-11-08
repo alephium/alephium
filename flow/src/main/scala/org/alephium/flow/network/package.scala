@@ -27,7 +27,7 @@ package object network {
   val LegacyBlocksPerWindow: Int             = MaxRequestNum
   val FastBlocksPerWindow: Int               = 2048
   val FastBlocksWindowSizeMainnet: Duration  = Duration.ofSecondsUnsafe(15)
-  val MaxBlocksInFlightPerPeer: Int          = MaxRequestNum
+  val MaxBlocksInFlightPerPeer: Int          = 256
   val HeadersPerWindow: Int                  = FlowDataPayloadLimits.MaxHeaderHeightsPerSyncRequest
   val MinFlowDataHashRequestNum: Int         = FlowDataPayloadLimits.MinHashesPerRequest
   val MaxFlowDataHashesPerChain: Int         = FlowDataPayloadLimits.MaxHashesPerChain

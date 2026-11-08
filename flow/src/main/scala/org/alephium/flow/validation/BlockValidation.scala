@@ -746,7 +746,7 @@ trait BlockValidation extends Validation[Block, InvalidBlockStatus, Option[World
 
   private[validation] def checkBlockDoubleSpending(block: Block): BlockValidationResult[Unit] = {
     val utxoUsed = scala.collection.mutable.Set.empty[TxOutputRef]
-    block.nonCoinbase.foreachE { tx =>
+    block.transactions.foreachE { tx =>
       tx.unsigned.inputs.foreachE { input =>
         if (utxoUsed.contains(input.outputRef)) {
           invalidBlock(BlockDoubleSpending)

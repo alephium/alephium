@@ -29,7 +29,7 @@ import org.alephium.flow.network.{
   SyncPeerProfile
 }
 import org.alephium.flow.network.sync.BrokerStatusTracker.BrokerStatus
-import org.alephium.flow.network.sync.SyncState.{BlockBatch, BlockDownloadTask}
+import org.alephium.flow.network.sync.SyncState.{BatchSize, BlockBatch, BlockDownloadTask}
 import org.alephium.flow.setting.NetworkSetting
 import org.alephium.protocol.Generators
 import org.alephium.protocol.message.{P2PV2, P2PVersion}
@@ -129,12 +129,29 @@ class BrokerStatusTrackerSpec extends AlephiumFlowActorSpec with Generators {
     status.clear()
     status.rateLimiter.clear()
     status.updateTips(genChainTips(Int.MaxValue))
-    val task1 =
-      BlockDownloadTask(ChainIndex.unsafe(0, 0), 1, MaxBlocksInFlightPerPeer / 2, None)
-    status.canDownload(task1) is true
-    status.canDownload(task1) is true
-    status.requestNum = 0
+    val task1 = BlockDownloadTask(ChainIndex.unsafe(0, 0), 1, BatchSize, None)
+    (0 until LegacyBlocksPerWindow / BatchSize).foreach(_ => status.canDownload(task1) is true)
+    status.requestNum is 0
     status.canDownload(task1) is false
+  }
+
+  it should "keep at most two full block batches in flight" in new BrokerStatusFixture {
+    MaxBlocksInFlightPerPeer is 2 * BatchSize
+
+    status.updateTips(genChainTips(Int.MaxValue))
+    val chainIndex = ChainIndex.unsafe(0, 0)
+    val tasks = AVector.tabulate(3) { index =>
+      BlockDownloadTask(chainIndex, index * BatchSize + 1, (index + 1) * BatchSize, None)
+    }
+    status.canDownload(tasks(0)) is true
+    status.addPendingTask(tasks(0))
+    status.canDownload(tasks(1)) is true
+    status.addPendingTask(tasks(1))
+    status.requestNum is MaxBlocksInFlightPerPeer
+    status.canDownload(tasks(2)) is false
+
+    status.removePendingTask(tasks(0))
+    status.canDownload(tasks(2)) is true
   }
 
   it should "select the block window from the peer release" in new BrokerStatusFixture {

@@ -1222,7 +1222,7 @@ class BlockFlowSynchronizerSpec extends AlephiumActorSpec {
     blockFlowSynchronizerActor.downloadBlocks()
     brokers.foreach { broker =>
       broker._3.expectMsgPF() { case msg: BrokerHandler.DownloadBlockTasks =>
-        msg.tasks.length is 3
+        msg.tasks.length is MaxBlocksInFlightPerPeer / BatchSize
         msg.tasks.foreach(_.size is BatchSize)
       }
     }
@@ -1260,22 +1260,28 @@ class BlockFlowSynchronizerSpec extends AlephiumActorSpec {
     blockFlowSynchronizerActor.continueDownloadTask is None
   }
 
-  it should "not assign a second block wave to a legacy peer within one window" in new BlockFlowSynchronizerV2Fixture {
+  it should "limit the block waves to a legacy peer by its block window" in new BlockFlowSynchronizerV2Fixture {
     val (brokerActor, brokerStatus, probe) = addBroker()
     val chainIndex                         = ChainIndex.unsafe(0, 0)
     val syncingChain                       = addSyncingChain(chainIndex, Int.MaxValue, brokerActor)
     syncingChain.taskQueue.addAll(genTasks(chainIndex, 20))
 
+    // Each wave is limited by the blocks in flight, and all waves together by the window.
+    val waveNum = LegacyBlocksPerWindow / MaxBlocksInFlightPerPeer
     blockFlowSynchronizerActor.downloadBlocks()
-    val firstWave = probe.expectMsgType[BrokerHandler.DownloadBlockTasks]
-    val firstSize = firstWave.tasks.fold(0)(_ + _.size)
-    (firstSize <= LegacyBlocksPerWindow) is true
+    (0 until waveNum).foreach { _ =>
+      val wave     = probe.expectMsgType[BrokerHandler.DownloadBlockTasks]
+      val waveSize = wave.tasks.fold(0)(_ + _.size)
+      waveSize is MaxBlocksInFlightPerPeer
+      brokerStatus.requestNum is waveSize
 
-    val completed = firstWave.tasks.map(task => (task, AVector.empty[Block], true))
-    blockFlowSynchronizer.tell(
-      BlockFlowSynchronizer.UpdateBlockDownloaded(completed),
-      brokerActor.ref
-    )
+      val completed = wave.tasks.map(task => (task, AVector.empty[Block], true))
+      blockFlowSynchronizer.tell(
+        BlockFlowSynchronizer.UpdateBlockDownloaded(completed),
+        brokerActor.ref
+      )
+    }
+    (waveNum * MaxBlocksInFlightPerPeer + SyncState.BatchSize > LegacyBlocksPerWindow) is true
     probe.expectNoMessage()
     brokerStatus.requestNum is 0
     blockFlowSynchronizerActor.continueDownloadTask.isDefined is true
@@ -1302,7 +1308,11 @@ class BlockFlowSynchronizerSpec extends AlephiumActorSpec {
     val chainTips = genChainTips.map(tip => tip.copy(height = Int.MaxValue))
     brokerStatus.updateTips(chainTips)
 
-    val allTasks = allChains.sortBy(_._2.length).reverse.map(_._2.head).slice(0, 6)
+    val allTasks = allChains
+      .sortBy(_._2.length)
+      .reverse
+      .map(_._2.head)
+      .slice(0, MaxBlocksInFlightPerPeer / BatchSize)
     blockFlowSynchronizerActor.downloadBlocks()
     probe.expectMsgPF() { case BrokerHandler.DownloadBlockTasks(tasks) => tasks is allTasks }
   }

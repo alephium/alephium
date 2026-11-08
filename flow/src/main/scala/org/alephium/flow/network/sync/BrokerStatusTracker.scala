@@ -62,6 +62,8 @@ object BrokerStatusTracker {
       }
     }
 
+    // `MaxBlocksInFlightPerPeer` is two full sync batches. Block responses have no byte limit, so
+    // the peer must not queue more than one response behind the response that it is writing.
     private def canDownloadWithoutRateLimit(
         task: BlockDownloadTask
     )(implicit groupConfig: GroupConfig): Boolean = {

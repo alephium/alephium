@@ -553,14 +553,18 @@ trait SyncV2Handler { _: BrokerHandler =>
     }
   }
 
+  // Send one request for each task. Block responses have no byte limit, so one request for many
+  // tasks can get a response that is larger than the connection buffer of either node.
   private def handleDownloadBlocksRequest(cmd: BaseBrokerHandler.DownloadBlockTasks): Unit = {
-    val heights = cmd.tasks.map(task => (task.chainIndex, task.heightRange))
-    val request = BlocksAndUnclesByHeightsRequest(heights)
-    log.debug(
-      s"Sending BlocksAndUnclesByHeightsRequest to $remoteAddress: " +
-        s"${BrokerHandler.showIndexedHeights(heights)}, id: ${request.id.value.v}"
-    )
-    sendRequest(request, Some(cmd))
+    cmd.tasks.foreach { task =>
+      val heights = AVector((task.chainIndex, task.heightRange))
+      val request = BlocksAndUnclesByHeightsRequest(heights)
+      log.debug(
+        s"Sending BlocksAndUnclesByHeightsRequest to $remoteAddress: " +
+          s"${BrokerHandler.showIndexedHeights(heights)}, id: ${request.id.value.v}"
+      )
+      sendRequest(request, Some(BaseBrokerHandler.DownloadBlockTasks(AVector(task))))
+    }
   }
 
   private def handleBlocksResponse(id: RequestId, blockss: AVector[AVector[Block]]): Unit = {

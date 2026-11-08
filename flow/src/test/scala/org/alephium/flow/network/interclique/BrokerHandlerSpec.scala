@@ -1178,17 +1178,57 @@ class BrokerHandlerSpec extends AlephiumFlowActorSpec {
     expectTerminated(brokerHandler.ref)
   }
 
-  it should "handle download block tasks" in new DownloadBlocksFixture {
-    val task = BlockDownloadTask(chainIndex, 1, 50, None)
-    brokerHandler ! BaseBrokerHandler.DownloadBlockTasks(AVector(task))
-    connectionHandler.expectMsgPF() { case ConnectionHandler.Send(message) =>
-      val payload = Message
-        .deserialize(message)
-        .rightValue
-        .payload
-        .asInstanceOf[BlocksAndUnclesByHeightsRequest]
-      payload.data is AVector((chainIndex, BlockHeightRange.from(1, 50, 1)))
+  it should "send one blocks request for each download task" in new DownloadBlocksFixture {
+    val task0 = BlockDownloadTask(chainIndex, 1, 50, None)
+    val task1 = BlockDownloadTask(chainIndex, 51, 100, None)
+    brokerHandler ! BaseBrokerHandler.DownloadBlockTasks(AVector(task0, task1))
+    Seq(task0, task1).foreach { task =>
+      connectionHandler.expectMsgPF() { case ConnectionHandler.Send(message) =>
+        val payload = Message
+          .deserialize(message)
+          .rightValue
+          .payload
+          .asInstanceOf[BlocksAndUnclesByHeightsRequest]
+        payload.data is AVector((chainIndex, task.heightRange))
+        brokerHandlerActor.pendingRequests(payload.id).command is
+          Some(BaseBrokerHandler.DownloadBlockTasks(AVector(task)))
+      }
     }
+    task0.heightRange is BlockHeightRange.from(1, 50, 1)
+    brokerHandlerActor.pendingRequests.size is 2
+  }
+
+  it should "handle the blocks response of each download task separately" in new DownloadBlocksFixture {
+    val blocks = genBlocks(4)
+    val task0  = BlockDownloadTask(chainIndex, 1, 2, None)
+    val task1  = BlockDownloadTask(chainIndex, 3, 4, None)
+    brokerHandler ! BaseBrokerHandler.DownloadBlockTasks(AVector(task0, task1))
+    val requestIds = Seq(task0, task1).map { _ =>
+      connectionHandler.expectMsgPF() { case ConnectionHandler.Send(message) =>
+        Message
+          .deserialize(message)
+          .rightValue
+          .payload
+          .asInstanceOf[BlocksAndUnclesByHeightsRequest]
+          .id
+      }
+    }
+
+    brokerHandler ! BaseBrokerHandler.Received(
+      BlocksAndUnclesByHeightsResponse(requestIds(1), AVector(blocks.drop(2)))
+    )
+    blockFlowSynchronizer.expectMsg(
+      BlockFlowSynchronizer.UpdateBlockDownloaded(AVector((task1, blocks.drop(2), true)))
+    )
+    brokerHandlerActor.pendingRequests.keySet is Set(requestIds(0))
+
+    brokerHandler ! BaseBrokerHandler.Received(
+      BlocksAndUnclesByHeightsResponse(requestIds(0), AVector(blocks.take(2)))
+    )
+    blockFlowSynchronizer.expectMsg(
+      BlockFlowSynchronizer.UpdateBlockDownloaded(AVector((task0, blocks.take(2), true)))
+    )
+    brokerHandlerActor.pendingRequests.isEmpty is true
   }
 
   it should "handle blocks request" in new DownloadBlocksFixture {

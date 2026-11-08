@@ -326,6 +326,7 @@ trait TxValidation {
     for {
       _ <- checkVersion(tx)
       _ <- checkNetworkId(tx)
+      _ <- checkNonCoinbaseInputs(tx, isCoinbase)
       _ <- checkInputNum(tx, chainIndex.isIntraGroup)
       _ <- checkOutputNum(tx, chainIndex.isIntraGroup)
       _ <- checkScriptSigNum(tx, chainIndex.isIntraGroup)
@@ -396,6 +397,7 @@ trait TxValidation {
   // format: off
   protected[validation] def checkVersion(tx: Transaction): TxValidationResult[Unit]
   protected[validation] def checkNetworkId(tx: Transaction): TxValidationResult[Unit]
+  protected[validation] def checkNonCoinbaseInputs(tx: Transaction, isCoinbase: Boolean): TxValidationResult[Unit]
   protected[validation] def checkInputNum(tx: Transaction, isIntraGroup: Boolean): TxValidationResult[Unit]
   protected[validation] def checkOutputNum(tx: Transaction, isIntraGroup: Boolean): TxValidationResult[Unit]
   protected[validation] def checkScriptSigNum(tx: Transaction, isIntraGroup: Boolean): TxValidationResult[Unit]
@@ -473,6 +475,13 @@ object TxValidation {
       } else {
         invalidTx(InvalidNetworkId)
       }
+    }
+
+    protected[validation] def checkNonCoinbaseInputs(
+        tx: Transaction,
+        isCoinbase: Boolean
+    ): TxValidationResult[Unit] = {
+      if (!isCoinbase && tx.unsigned.inputs.isEmpty) invalidTx(NoInputs) else validTx(())
     }
 
     protected[validation] def checkInputNum(
@@ -1204,7 +1213,10 @@ object TxValidation {
                 if (tx.contractInputs.nonEmpty) {
                   invalidTx(ContractInputsShouldBeEmptyForFailedTxScripts)
                 } else {
-                  checkScriptExeFlag(tx, false, GasBox.zero)
+                  for {
+                    gasBox <- checkScriptExeFlag(tx, false, GasBox.zero)
+                    _ <- checkFailedTxOutputs(tx, script, preAssetOutputs, blockEnv.getHardFork())
+                  } yield gasBox
                 }
               case Left(Left(ioFalure)) => Left(Left(ioFalure.error))
             }
@@ -1223,6 +1235,23 @@ object TxValidation {
         } else {
           checkScriptExeFlag(tx, true, gasRemaining)
         }
+      }
+    }
+
+    private def checkFailedTxOutputs(
+        tx: Transaction,
+        script: StatefulScript,
+        preAssetOutputs: AVector[AssetOutput],
+        hardFork: HardFork
+    ): TxValidationResult[Unit] = {
+      if (hardFork.isDanubeEnabled()) {
+        FlowUtils.convertFailedScriptTx(preAssetOutputs, tx.toTemplate, script) match {
+          case Some(failedTx) if failedTx.generatedOutputs == tx.generatedOutputs => validTx(())
+          case Some(_) => invalidTx(InvalidGeneratedOutputs)
+          case None    => invalidTx(InvalidRemainingBalancesForFailedScriptTx)
+        }
+      } else {
+        validTx(())
       }
     }
 

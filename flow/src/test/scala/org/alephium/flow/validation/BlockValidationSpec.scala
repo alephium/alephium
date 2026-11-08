@@ -1314,7 +1314,7 @@ class BlockValidationSpec extends AlephiumSpec {
     lazy val minerLockupScript                 = LockupScript.p2pkh(minerPublicKey)
     lazy val (genesisPrivateKey, _, _)         = genesisKeys(chainIndex.from.value)
 
-    private def prepareUtxos() = {
+    def prepareUtxos() = {
       val (privateKey, publicKey) = chainIndex.from.generateKey
       val utxoLength              = 2
       (0 until utxoLength).foreach { _ =>
@@ -1357,7 +1357,7 @@ class BlockValidationSpec extends AlephiumSpec {
       Transaction.from(unsignedTx, AVector(signature))
     }
 
-    private def randomPoLWTarget(blockTargetTime: Duration): Target = {
+    def randomPoLWTarget(blockTargetTime: Duration): Target = {
       val from = Target.from(HashRate.unsafe(BigInteger.ONE.shiftLeft(62)), blockTargetTime)
       val to   = Target.from(HashRate.unsafe(BigInteger.ONE.shiftLeft(61)), blockTargetTime)
       Target.unsafe(nextU256(U256.unsafe(from.value), U256.unsafe(to.value)).v)
@@ -1573,4 +1573,92 @@ class BlockValidationSpec extends AlephiumSpec {
     blockFlow.getCache(block0).add(block0)
     validate(block1, blockFlow).isRight is true
   }
+
+  trait PoLWDoubleSpendingFixture extends PoLWCoinbaseFixture {
+    setHardFork(HardFork.Danube)
+
+    lazy val (utxos, privateKey) = prepareUtxos()
+
+    // The coinbase changed: update the merkle root, and keep the chain index of the block
+    def updateTxsHash(block: Block): Block = {
+      val txsHash = Block.calTxsHash(block.transactions)
+      val header = Iterator
+        .continually(block.header.copy(txsHash = txsHash, nonce = Nonce.unsecureRandom()))
+        .find(_.chainIndex == chainIndex)
+        .get
+      block.copy(header = header)
+    }
+
+    def polwBlock(nonCoinbase: AVector[Transaction] = AVector.empty): Block = {
+      val coinbaseUtxos = utxos
+      val bestDeps      = blockFlow.getBestDeps(chainIndex, HardFork.Danube)
+      val parentTs      = blockFlow.getBlockHeaderUnsafe(bestDeps.parentHash(chainIndex)).timestamp
+      val blockTs       = FlowUtils.nextTimeStamp(parentTs)
+      val block         = mineWithoutCoinbase(blockFlow, chainIndex, AVector.empty, blockTs)
+      val config        = consensusConfigs.getConsensusConfig(block.timestamp)
+      val polwTarget    = randomPoLWTarget(config.blockTargetTime)
+      assume(config.emission.shouldEnablePoLW(polwTarget))
+      val header     = block.header.copy(target = polwTarget)
+      val coinbaseTx = buildPoLWCoinbaseTx(header, AVector.empty, coinbaseUtxos, privateKey)
+      updateTxsHash(block.copy(header = header, transactions = nonCoinbase :+ coinbaseTx))
+    }
+
+    // Add the first input again, and pay its amount to the change output
+    def duplicateCoinbaseInput(block: Block): Block = {
+      val input  = block.coinbase.unsigned.inputs.head
+      val amount = utxos.find(_.ref == input.outputRef).get.output.amount
+      updateTxsHash(block.Coinbase.unsignedTx { unsigned =>
+        val index  = unsigned.fixedOutputs.length - 1
+        val change = unsigned.fixedOutputs(index)
+        val output = change.copy(amount = change.amount.addUnsafe(amount))
+        unsigned.copy(
+          inputs = unsigned.inputs :+ input,
+          fixedOutputs = unsigned.fixedOutputs.replace(index, output)
+        )
+      })
+    }
+
+    def testDuplicateCoinbaseInput(): Assertion = {
+      val block = polwBlock()
+      checkBlockAfterHeader(block, blockFlow).isRight is true
+
+      val duplicated = duplicateCoinbaseInput(block)
+      duplicated.fail(BlockDoubleSpending)(checkBlockDoubleSpending)
+      checkBlockAfterHeader(duplicated, blockFlow).left.value isE BlockDoubleSpending
+    }
+  }
+
+  it should "reject an intra group PoLW coinbase that spends an input twice" in
+    new PoLWDoubleSpendingFixture {
+      override lazy val chainIndex: ChainIndex = ChainIndex.unsafe(0, 0)
+      testDuplicateCoinbaseInput()
+    }
+
+  it should "reject an inter group PoLW coinbase that spends an input twice" in
+    new PoLWDoubleSpendingFixture {
+      override lazy val chainIndex: ChainIndex = ChainIndex.unsafe(0, 1)
+      testDuplicateCoinbaseInput()
+    }
+
+  it should "reject a PoLW coinbase and a tx that spend the same input" in
+    new PoLWDoubleSpendingFixture {
+      override lazy val chainIndex: ChainIndex = ChainIndex.unsafe(0, 0)
+
+      val publicKey = privateKey.publicKey
+      val spent     = utxos.head
+      val output = AssetOutput(
+        spent.output.amount.subUnsafe(nonCoinbaseMinGasPrice * minimalGas),
+        LockupScript.p2pkh(publicKey),
+        TimeStamp.zero,
+        AVector.empty,
+        ByteString.empty
+      )
+      val input = TxInput(spent.ref, UnlockScript.p2pkh(publicKey))
+      val tx    = Transaction.from(UnsignedTransaction(AVector(input), AVector(output)), privateKey)
+
+      val block = polwBlock(AVector(tx))
+      block.coinbase.unsigned.inputs.exists(_.outputRef == spent.ref) is true
+      block.fail(BlockDoubleSpending)(checkBlockDoubleSpending)
+      checkBlockAfterHeader(block, blockFlow).left.value isE BlockDoubleSpending
+    }
 }
