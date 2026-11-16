@@ -29,6 +29,8 @@ import ch.qos.logback.core.OutputStreamAppender
 import ch.qos.logback.core.status.Status
 
 abstract class LoggingConfigSpecBase extends AlephiumSpec {
+  private val loggerName = "logging-test"
+
   "Logging configuration" should "preserve color by default and accept plain output" in {
     Seq(None, Some("color"), Some("plain"), Some("unknown")).foreach { style =>
       val directory = Files.createTempDirectory("logging-config")
@@ -44,9 +46,9 @@ abstract class LoggingConfigSpecBase extends AlephiumSpec {
         val logger = context.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME)
         val event  = new LoggingEvent()
         event.setLevel(Level.WARN)
-        event.setLoggerName("logging-test")
+        event.setLoggerName(loggerName)
         event.setMessage("log-message")
-        event.setThreadName("logging-test")
+        event.setThreadName(loggerName)
         val appenders = logger.iteratorForAppenders().asScala.toVector
         appenders.length is 3
         appenders.foreach { appender =>
@@ -57,7 +59,7 @@ abstract class LoggingConfigSpecBase extends AlephiumSpec {
           val rendered = new String(encoder.encode(event), StandardCharsets.UTF_8)
           rendered.contains("log-message") is true
           rendered.contains("WARN") is true
-          rendered.contains("logging-test") is true
+          rendered.contains(loggerName) is true
           rendered.contains("\u001b[") is (style != Some("plain"))
         }
       } finally {
