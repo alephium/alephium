@@ -1313,19 +1313,8 @@ object TxValidation {
                     remaining
                   }
                 }
-              case Left(Right(_: BreakingInstr)) =>
-                // This case should already be filtered by mempool and block assembly, double check here
-                invalidTx(UsingBreakingInstrs)
-              case Left(Right(_)) =>
-                // The failed script does not consume the declared contract inputs
-                if (tx.contractInputs.nonEmpty) {
-                  invalidTx(ContractInputsShouldBeEmptyForFailedTxScripts)
-                } else {
-                  for {
-                    gasBox <- checkScriptExeFlag(tx, false, GasBox.zero)
-                    _ <- checkFailedTxOutputs(tx, script, preAssetOutputs, blockEnv.getHardFork())
-                  } yield gasBox
-                }
+              case Left(Right(error)) =>
+                checkFailedTxScript(error, tx, script, preAssetOutputs, blockEnv.getHardFork())
               case Left(Left(ioFalure)) => Left(Left(ioFalure.error))
             }
           case None =>
@@ -1344,6 +1333,29 @@ object TxValidation {
           checkScriptExeFlag(tx, true, checked.gasRemaining)
         }
       }
+    }
+
+    private def checkFailedTxScript(
+        error: ExeFailure,
+        tx: Transaction,
+        script: StatefulScript,
+        preAssetOutputs: AVector[AssetOutput],
+        hardFork: HardFork
+    ): TxValidationResult[GasBox] = error match {
+      case _: ContractExecutionBlocked =>
+        // A blocked call also invalidates a transaction marked as failed.
+        invalidTx(BlockedContractCall)
+      case _: BreakingInstr =>
+        // This case should already be filtered by mempool and block assembly, double check here
+        invalidTx(UsingBreakingInstrs)
+      case _ if tx.contractInputs.nonEmpty =>
+        // The failed script does not consume the declared contract inputs.
+        invalidTx(ContractInputsShouldBeEmptyForFailedTxScripts)
+      case _ =>
+        for {
+          gasBox <- checkScriptExeFlag(tx, false, GasBox.zero)
+          _      <- checkFailedTxOutputs(tx, script, preAssetOutputs, hardFork)
+        } yield gasBox
     }
 
     private def checkFailedTxOutputs(

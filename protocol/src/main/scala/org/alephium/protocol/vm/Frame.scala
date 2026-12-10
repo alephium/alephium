@@ -21,10 +21,11 @@ import scala.annotation.{switch, tailrec}
 import org.apache.pekko.util.ByteString
 
 import org.alephium.protocol.model.{minimalContractStorageDeposit, Address, ContractId, TokenId}
+import org.alephium.protocol.model.NetworkId.AlephiumMainNet
 import org.alephium.protocol.vm.{createContractEventIndex, destroyContractEventIndex}
 import org.alephium.protocol.vm.TokenIssuance
 import org.alephium.serde.{avectorSerde, deserialize}
-import org.alephium.util.{AVector, Bytes, U256}
+import org.alephium.util.{AVector, Bytes, TimeStamp, U256}
 
 // scalastyle:off number.of.methods file.size.limit
 abstract class Frame[Ctx <: StatelessContext] {
@@ -726,12 +727,23 @@ final case class StatefulFrame(
     }
   }
 
-  def callExternal(index: Byte): ExeResult[Option[Frame[StatefulContext]]] = {
+  private def loadExternalContract(): ExeResult[StatefulContractObject] = {
     advancePC()
     for {
-      _           <- ctx.chargeGas(GasSchedule.callGas)
-      contractId  <- popContractId()
-      contractObj <- ctx.loadContractObj(contractId)
+      _          <- ctx.chargeGas(GasSchedule.callGas)
+      contractId <- popContractId()
+      contractObj <-
+        if (StatefulFrame.isExecutionBlocked(contractId, ctx.blockEnv)) {
+          failed(ContractExecutionBlocked(contractId))
+        } else {
+          ctx.loadContractObj(contractId)
+        }
+    } yield contractObj
+  }
+
+  def callExternal(index: Byte): ExeResult[Option[Frame[StatefulContext]]] = {
+    for {
+      contractObj <- loadExternalContract()
       newFrame    <- externalMethodFrame(contractObj, Bytes.toPosInt(index))
     } yield Some(newFrame)
   }
@@ -739,16 +751,25 @@ final case class StatefulFrame(
   def callExternalBySelector(
       selector: Method.Selector
   ): ExeResult[Option[Frame[StatefulContext]]] = {
-    advancePC()
     for {
-      _              <- ctx.chargeGas(GasSchedule.callGas)
-      contractId     <- popContractId()
-      contractObj    <- ctx.loadContractObj(contractId)
+      contractObj    <- loadExternalContract()
       selectedMethod <- contractObj.code.getMethodBySelector(selector)
       _        <- ctx.chargeGas(GasSchedule.selectorCallSearchGas(selectedMethod.methodSearched))
       newFrame <- externalMethodFrame(contractObj, selectedMethod.methodIndex)
     } yield Some(newFrame)
   }
+}
+
+object StatefulFrame {
+  private val blockedContractId = Address
+    .contract("xEdq4HBNBDkUUAcggncMcVmH5NozPVRwSVWBBZ3GHDWF")
+    .fold(message => throw new IllegalArgumentException(message), _.contractId)
+  // scalastyle:off magic.number
+  private val blockCallsFrom = TimeStamp.unsafe(1796903337964L) // 2026-12-10T11:48:57.964Z
+  // scalastyle:on magic.number
+
+  private def isExecutionBlocked(id: ContractId, env: BlockEnv): Boolean =
+    id == blockedContractId && env.networkId == AlephiumMainNet && env.timeStamp >= blockCallsFrom
 }
 
 object Frame {

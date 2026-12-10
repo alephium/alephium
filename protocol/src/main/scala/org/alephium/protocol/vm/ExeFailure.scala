@@ -350,6 +350,9 @@ case object GasOverPaid                                 extends ExeFailure
 case object ContractPoolOverflow                        extends ExeFailure
 case object ContractFieldOverflow                       extends ExeFailure
 final case class ContractLoadDisallowed(id: ContractId) extends ExeFailure
+final case class ContractExecutionBlocked(id: ContractId) extends ExeFailure {
+  override def toString: String = s"Execution blocked for contract ${Address.contract(id)}"
+}
 case object ContractAssetAlreadyInUsing extends ExeFailure {
   override def toString: String = {
     s"Contract assets can only be loaded once per transaction, to prevent reentrancy attacks! Rhone upgrade will support method-level reentrancy protection."
