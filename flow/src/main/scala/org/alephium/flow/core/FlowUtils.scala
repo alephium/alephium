@@ -506,7 +506,9 @@ trait FlowUtils
           groupView,
           blockEnv,
           preOutputs,
-          txIndex
+          txIndex,
+          // `validateTemplate` does this check, and it removes a bad tx from the template
+          withNewTokenCheck = false
         )
         result match {
           case Right(successfulTx) => Right(successfulTx)

@@ -404,6 +404,9 @@ trait StatefulContext extends StatelessContext with ContractPool {
 
   lazy val generatedOutputs: ArrayBuffer[TxOutput] = ArrayBuffer.empty
 
+  private var recordedIssuances                            = AVector.empty[(TokenId, U256)]
+  private[vm] def tokenIssuances: AVector[(TokenId, U256)] = recordedIssuances
+
   def nextOutputIndex: Int
 
   def nextContractOutputRef(output: ContractOutput): ContractOutputRef =
@@ -561,13 +564,14 @@ trait StatefulContext extends StatelessContext with ContractPool {
       initialMutFields: AVector[Val],
       tokenIssuanceInfo: Option[TokenIssuance.Info]
   ): ExeResult[ContractId] = {
-    tokenIssuanceInfo.foreach { info =>
-      info.transferTo match {
-        case Some(transferTo) =>
-          outputBalances.addToken(transferTo, TokenId.from(contractId), info.amount.v)
-        case None =>
-          initialBalances.addToken(TokenId.from(contractId), info.amount.v)
+    val creditedIssuance = tokenIssuanceInfo.flatMap { info =>
+      val tokenId = TokenId.from(contractId)
+      val amount  = info.amount.v
+      val credited = info.transferTo match {
+        case Some(transferTo) => outputBalances.addToken(transferTo, tokenId, amount)
+        case None             => initialBalances.addToken(tokenId, amount)
       }
+      credited.map(_ => tokenId -> amount)
     }
 
     val contractOutput = ContractOutput(
@@ -598,6 +602,7 @@ trait StatefulContext extends StatelessContext with ContractPool {
       )
       _ <- cacheNewContractIfNecessary(contractId)
     } yield {
+      creditedIssuance.foreach { issuance => recordedIssuances = recordedIssuances :+ issuance }
       contractId
     }
   }

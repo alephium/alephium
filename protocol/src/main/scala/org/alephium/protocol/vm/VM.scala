@@ -488,7 +488,8 @@ object StatefulVM {
       contractInputs: AVector[ContractOutputRef],
       contractPrevOutputs: AVector[ContractOutput],
       generatedOutputs: AVector[TxOutput],
-      autoFundDustAmount: U256
+      autoFundDustAmount: U256,
+      tokenIssuances: AVector[(TokenId, U256)]
   )
 
   // scalastyle:off parameter.number
@@ -544,16 +545,17 @@ object StatefulVM {
   ): ExeResult[TxScriptExecution] = {
     for {
       _ <- execute(context, script.toObject, AVector.empty)
-    } yield prepareResultMockup(context)
+    } yield executionResult(context)
   }
 
-  private def prepareResultMockup(context: StatefulContext): TxScriptExecution = {
+  private def executionResult(context: StatefulContext): TxScriptExecution = {
     TxScriptExecution(
       context.gasRemaining,
       AVector.from(context.contractInputs.view.map(_._1)),
       AVector.from(context.contractInputs.view.map(_._2)),
       AVector.from(context.generatedOutputs),
-      context.totalAutoFundDustAmount
+      context.totalAutoFundDustAmount,
+      context.tokenIssuances
     )
   }
 
@@ -586,15 +588,7 @@ object StatefulVM {
     for {
       _ <- checkRemainingSignatures(context)
       _ <- VM.checkContractAttoAlphAmounts(context.generatedOutputs, context.getHardFork())
-    } yield {
-      TxScriptExecution(
-        context.gasRemaining,
-        AVector.from(context.contractInputs.view.map(_._1)),
-        AVector.from(context.contractInputs.view.map(_._2)),
-        AVector.from(context.generatedOutputs),
-        context.totalAutoFundDustAmount
-      )
-    }
+    } yield executionResult(context)
   }
 
   def checkRemainingSignatures(context: StatefulContext): ExeResult[Unit] = {

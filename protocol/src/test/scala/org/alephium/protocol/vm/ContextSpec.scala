@@ -75,6 +75,50 @@ class ContextSpec
     context.contractExists(contractId1) isE true
   }
 
+  it should "record issuance only after the issuing contract has been created" in new Fixture {
+    val existing = createContract()
+    def issue(id: ContractId, amount: U256) = context.createContract(
+      id,
+      StatefulContract.forSMT,
+      AVector.empty,
+      MutBalancesPerLockup.alph(minimalAlphInContract),
+      AVector.empty,
+      Some(TokenIssuance.Info(Val.U256(amount), None))
+    )
+
+    context.tokenIssuances.isEmpty is true
+    issue(existing, U256.Two).leftValue isE ContractAlreadyExists(Address.contract(existing))
+    context.tokenIssuances.isEmpty is true
+    val first =
+      ContractId.from(context.txId, context.nextOutputIndex, context.blockEnv.chainIndex.from)
+    issue(first, U256.One) isE first
+    val second =
+      ContractId.from(context.txId, context.nextOutputIndex, context.blockEnv.chainIndex.from)
+    issue(second, U256.Two) isE second
+    context.tokenIssuances is AVector(
+      TokenId.from(first)  -> U256.One,
+      TokenId.from(second) -> U256.Two
+    )
+  }
+
+  it should "record only the token amount credited at creation" in new Fixture {
+    val id =
+      ContractId.from(context.txId, context.nextOutputIndex, context.blockEnv.chainIndex.from)
+    val balances = MutBalancesPerLockup.alph(minimalAlphInContract)
+    balances.addToken(TokenId.from(id), U256.MaxValue) is Some(())
+    context
+      .createContract(
+        id,
+        StatefulContract.forSMT,
+        AVector.empty,
+        balances,
+        AVector.empty,
+        Some(TokenIssuance.Info(Val.U256(U256.One), None))
+      )
+      .rightValue
+    context.tokenIssuances.isEmpty is true
+  }
+
   it should "generate asset output" in new Fixture {
     val assetOutput = assetOutputGen(GroupIndex.unsafe(0))(_tokensGen =
       tokensGen(1, Gen.choose(1, maxTokenPerAssetUtxo))

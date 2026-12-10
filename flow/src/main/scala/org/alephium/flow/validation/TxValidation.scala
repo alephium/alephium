@@ -28,13 +28,12 @@ import org.alephium.protocol.{ALPH, Hash, PublicKey, SignatureSchema}
 import org.alephium.protocol.config.{GroupConfig, NetworkConfig}
 import org.alephium.protocol.model._
 import org.alephium.protocol.vm.{InvalidSignature => _, OutOfGas => VMOutOfGas, _}
-import org.alephium.protocol.vm.StatefulVM.TxScriptExecution
 import org.alephium.util.{AVector, EitherF, TimeStamp, U256}
 
 // scalastyle:off number.of.methods file.size.limit
 trait TxValidation {
   import ValidationStatus._
-  import TxValidation.MempoolTxValidationContext
+  import TxValidation.{MempoolTxValidationContext, PreScriptValidation}
 
   implicit def groupConfig: GroupConfig
   implicit def networkConfig: NetworkConfig
@@ -104,11 +103,15 @@ trait TxValidation {
         context.groupView,
         context.blockEnv,
         context.preOutputs,
-        txIndex
+        txIndex,
+        withNewTokenCheck = true
       )
     } yield context.metadata
   }
 
+  // The block assembly sets `withNewTokenCheck` to false. The block validation of the template
+  // does this check, and it removes a bad tx without a failure of the full template.
+  // scalastyle:off method.length
   def validateSuccessfulScriptTxTemplate(
       tx: TransactionTemplate,
       script: StatefulScript,
@@ -116,7 +119,8 @@ trait TxValidation {
       groupView: BlockFlowGroupView[WorldState.Cached],
       blockEnv: BlockEnv,
       preOutputs: AVector[AssetOutput],
-      txIndex: Int
+      txIndex: Int,
+      withNewTokenCheck: Boolean
   ): TxValidationResult[Transaction] = {
     val stagingWorldState = groupView.worldState.staging()
     val scriptBaseGas     = GasCall.scriptBaseGas(script.bytes.length)
@@ -143,20 +147,34 @@ trait TxValidation {
         blockEnv.getHardFork(),
         isCoinbase = false
       ) // checked already
-      gasRemaining1 <- checkStatefulExceptTxScript(
+      checked <- checkStatefulExceptTxScript(
         successfulTx,
         blockEnv,
         preOutputs.as[TxOutput] ++ exeResult.contractPrevOutputs,
         None,
         txIndex
       )
-      gasRemaining2 <- fromOption(gasRemaining1.sub(scriptBaseGas), OutOfGas)
+      // The world state of the group view does not have the changes of this tx before the commit
+      _ <-
+        if (withNewTokenCheck) {
+          checkTokenIssuance(
+            successfulTx,
+            checked.requiredIssuance,
+            exeResult.tokenIssuances,
+            groupView.worldState,
+            blockEnv
+          )
+        } else {
+          validTx(())
+        }
+      gasRemaining2 <- fromOption(checked.gasRemaining.sub(scriptBaseGas), OutOfGas)
       _             <- fromOption(gasRemaining2.sub(exeGas), TxScriptExeFailed(VMOutOfGas))
     } yield {
       stagingWorldState.commit()
       successfulTx
     }
   }
+  // scalastyle:on method.length
 
   private def prepareNonScriptTxTemplate(
       tx: TransactionTemplate,
@@ -346,7 +364,7 @@ trait TxValidation {
       txIndex: Int
   ): TxValidationResult[Unit] = {
     for {
-      gasRemaining <- checkStatefulExceptTxScript(
+      checked <- checkStatefulExceptTxScript(
         tx,
         blockEnv,
         preOutputs,
@@ -357,7 +375,7 @@ trait TxValidation {
       _ <- checkTxScript(
         chainIndex,
         tx,
-        gasRemaining,
+        checked,
         worldState,
         preAssetOutputs,
         blockEnv,
@@ -371,11 +389,11 @@ trait TxValidation {
       preOutputs: AVector[TxOutput],
       coinbaseNetReward: Option[U256],
       txIndex: Int
-  ): TxValidationResult[GasBox] = {
+  ): TxValidationResult[PreScriptValidation] = {
     for {
-      _ <- checkLockTime(preOutputs, blockEnv.timeStamp)
-      _ <- checkAlphBalance(tx, preOutputs, coinbaseNetReward)
-      _ <- checkTokenBalance(tx, preOutputs)
+      _                <- checkLockTime(preOutputs, blockEnv.timeStamp)
+      _                <- checkAlphBalance(tx, preOutputs, coinbaseNetReward)
+      requiredIssuance <- checkTokenBalance(tx, preOutputs)
       gasRemaining <- checkGasAndWitnesses(
         tx,
         preOutputs,
@@ -383,7 +401,7 @@ trait TxValidation {
         coinbaseNetReward.isDefined,
         txIndex
       )
-    } yield gasRemaining
+    } yield PreScriptValidation(gasRemaining, requiredIssuance)
   }
 
   protected def getPrevAssetOutputs(
@@ -409,7 +427,14 @@ trait TxValidation {
 
   protected[validation] def checkLockTime(preOutputs: AVector[TxOutput], headerTs: TimeStamp): TxValidationResult[Unit]
   protected[validation] def checkAlphBalance(tx: Transaction, preOutputs: AVector[TxOutput], coinbaseNetReward: Option[U256]): TxValidationResult[Unit]
-  protected[validation] def checkTokenBalance(tx: Transaction, preOutputs: AVector[TxOutput]): TxValidationResult[Unit]
+  protected[validation] def checkTokenBalance(tx: Transaction, preOutputs: AVector[TxOutput]): TxValidationResult[Map[TokenId, U256]]
+  protected[validation] def checkTokenIssuance(
+    tx: Transaction,
+    requiredIssuance: Map[TokenId, U256],
+    tokenIssuances: AVector[(TokenId, U256)],
+    worldState: WorldState.Cached,
+    blockEnv: BlockEnv
+  ): TxValidationResult[Unit]
   def checkGasAndWitnesses(
     tx: Transaction,
     preOutputs: AVector[TxOutput],
@@ -420,7 +445,7 @@ trait TxValidation {
   protected[validation] def checkTxScript(
       chainIndex: ChainIndex,
       tx: Transaction,
-      gasRemaining: GasBox,
+      checked: PreScriptValidation,
       worldState: WorldState.Cached,
       preOutputs: AVector[AssetOutput],
       blockEnv: BlockEnv,
@@ -432,6 +457,25 @@ trait TxValidation {
 // Note: only non-coinbase transactions are validated here
 object TxValidation {
   import ValidationStatus._
+
+  // On the mainnet and the testnet, the token issuance check applies to blocks from this time.
+  // Older blocks keep the old rule, so a full sync still accepts them.
+  // scalastyle:off magic.number
+  val NewTokenCheckTimeStamp: TimeStamp = TimeStamp.unsafe(1796890440000L) // 2026-12-10T08:14:00Z
+  // scalastyle:on magic.number
+
+  def isNewTokenCheckEnabled(blockEnv: BlockEnv): Boolean = {
+    import org.alephium.protocol.model.NetworkId.{AlephiumMainNet, AlephiumTestNet}
+    val networkId    = blockEnv.networkId
+    val hasOldBlocks = networkId == AlephiumMainNet || networkId == AlephiumTestNet
+    blockEnv.getHardFork().isDanubeEnabled() &&
+    (!hasOldBlocks || blockEnv.timeStamp >= NewTokenCheckTimeStamp)
+  }
+
+  final private[validation] case class PreScriptValidation(
+      gasRemaining: GasBox,
+      requiredIssuance: Map[TokenId, U256]
+  )
 
   final private[flow] case class MempoolTxValidationContext(
       txId: TransactionId,
@@ -819,27 +863,76 @@ object TxValidation {
     protected[validation] def checkTokenBalance(
         tx: Transaction,
         preOutputs: AVector[TxOutput]
-    ): TxValidationResult[Unit] = {
+    ): TxValidationResult[Map[TokenId, U256]] = {
       for {
         inputBalances  <- computeTokenBalances(preOutputs)
         outputBalances <- computeTokenBalances(tx.allOutputs)
-        _ <- {
-          val ok = {
-            if (tx.isEntryMethodPayable && tx.scriptExecutionOk) {
-              // Token balance is validated in VM execution, but let's double check here
-              outputBalances.forall { case (tokenId, balance) =>
-                // either new token or no inflation
-                !inputBalances.contains(tokenId) || inputBalances(tokenId) >= balance
-              }
-            } else {
-              outputBalances.forall { case (tokenId, balance) =>
-                inputBalances.get(tokenId) == Option(balance)
-              }
+        required <- {
+          val payable   = tx.isEntryMethodPayable && tx.scriptExecutionOk
+          val newTokens = Map.newBuilder[TokenId, U256]
+          val valid = outputBalances.forall { case (tokenId, amount) =>
+            inputBalances.get(tokenId) match {
+              case Some(input) => if (payable) amount <= input else amount == input
+              case None if payable =>
+                newTokens += tokenId -> amount
+                true
+              case None => false
             }
           }
-          if (ok) validTx(()) else invalidTx(InvalidTokenBalance)
+          if (valid) validTx(newTokens.result()) else invalidTx(InvalidTokenBalance)
         }
-      } yield ()
+      } yield required
+    }
+
+    protected[validation] def checkTokenIssuance(
+        tx: Transaction,
+        requiredIssuance: Map[TokenId, U256],
+        tokenIssuances: AVector[(TokenId, U256)],
+        worldState: WorldState.Cached,
+        blockEnv: BlockEnv
+    ): TxValidationResult[Unit] = {
+      if (requiredIssuance.isEmpty || !TxValidation.isNewTokenCheckEnabled(blockEnv)) {
+        validTx(())
+      } else {
+        // Deduct each successful issuance from the amount to account for. This permits burns
+        // and avoids overflowing an intermediate sum when there are multiple receipts.
+        val remaining = mutable.Map.from(requiredIssuance)
+        tokenIssuances.foreach { case (tokenId, issued) =>
+          remaining.get(tokenId).foreach { needed =>
+            if (issued >= needed) {
+              remaining -= tokenId
+            } else {
+              remaining.update(tokenId, needed.subUnsafe(issued))
+            }
+          }
+        }
+        if (remaining.nonEmpty) {
+          invalidTx(InvalidTokenBalance)
+        } else {
+          checkNewTokenIssuers(tx, requiredIssuance.keySet, worldState)
+        }
+      }
+    }
+
+    // Read the issuers from the world state before committing this transaction.
+    private def checkNewTokenIssuers(
+        tx: Transaction,
+        tokenIds: Set[TokenId],
+        worldState: WorldState.Cached
+    ): TxValidationResult[Unit] = {
+      val contractTokens = tx.generatedOutputs.iterator.collect { case output: ContractOutput =>
+        TokenId.from(output.lockupScript.contractId)
+      }.toSet
+      if (!tokenIds.subsetOf(contractTokens)) {
+        invalidTx(InvalidTokenBalance)
+      } else {
+        EitherF.foreachTry(tokenIds) { tokenId =>
+          val issuer = ContractId.unsafe(tokenId.value)
+          from[InvalidTxStatus, Boolean](worldState.contractExists(issuer)).flatMap { exists =>
+            if (exists) invalidTx(InvalidTokenBalance) else validTx(())
+          }
+        }
+      }
     }
 
     @SuppressWarnings(Array("org.wartremover.warts.OptionPartial"))
@@ -1177,7 +1270,7 @@ object TxValidation {
     protected[validation] def checkTxScript(
         chainIndex: ChainIndex,
         tx: Transaction,
-        gasRemaining: GasBox,
+        checked: PreScriptValidation,
         worldState: WorldState.Cached,
         preAssetOutputs: AVector[AssetOutput],
         blockEnv: BlockEnv,
@@ -1190,20 +1283,35 @@ object TxValidation {
             executeTxScript(
               tx,
               script,
-              gasRemaining,
+              checked.gasRemaining,
               stagingWorldState,
               preAssetOutputs,
               blockEnv,
               txIndex
             ) match {
-              case Right(TxScriptExecution(remaining, contractInputs, _, generatedOutputs, _)) =>
-                if (contractInputs != tx.contractInputs) {
+              case Right(result) =>
+                if (result.contractInputs != tx.contractInputs) {
                   invalidTx(InvalidContractInputs)
-                } else if (generatedOutputs != tx.generatedOutputs) {
-                  invalidTx(InvalidGeneratedOutputs)
                 } else {
-                  stagingWorldState.commit()
-                  checkScriptExeFlag(tx, true, remaining)
+                  for {
+                    _ <- checkTokenIssuance(
+                      tx,
+                      checked.requiredIssuance,
+                      result.tokenIssuances,
+                      worldState,
+                      blockEnv
+                    )
+                    _ <-
+                      if (result.generatedOutputs == tx.generatedOutputs) {
+                        validTx(())
+                      } else {
+                        invalidTx(InvalidGeneratedOutputs)
+                      }
+                    remaining <- checkScriptExeFlag(tx, true, result.gasBox)
+                  } yield {
+                    stagingWorldState.commit()
+                    remaining
+                  }
                 }
               case Left(Right(_: BreakingInstr)) =>
                 // This case should already be filtered by mempool and block assembly, double check here
@@ -1226,14 +1334,14 @@ object TxValidation {
             } else if (tx.generatedOutputs.nonEmpty) {
               invalidTx(InvalidGeneratedOutputs)
             } else {
-              checkScriptExeFlag(tx, true, gasRemaining)
+              checkScriptExeFlag(tx, true, checked.gasRemaining)
             }
         }
       } else {
         if (tx.unsigned.scriptOpt.nonEmpty) {
           invalidTx(UnexpectedTxScript)
         } else {
-          checkScriptExeFlag(tx, true, gasRemaining)
+          checkScriptExeFlag(tx, true, checked.gasRemaining)
         }
       }
     }

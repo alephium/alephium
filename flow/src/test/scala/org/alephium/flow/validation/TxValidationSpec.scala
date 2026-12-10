@@ -1369,6 +1369,7 @@ class TxValidationSpec extends AlephiumFlowSpec with NoIndexModelGeneratorsLike 
   trait ScriptFixture extends GasFixture {
     def rawScript: String
 
+    lazy val checked    = TxValidation.PreScriptValidation(initialGas, Map.empty)
     lazy val script     = Compiler.compileTxScript(rawScript).rightValue
     lazy val chainIndex = ChainIndex.unsafe(0, 0)
     lazy val block      = simpleScript(blockFlow, chainIndex, script)
@@ -1387,14 +1388,14 @@ class TxValidationSpec extends AlephiumFlowSpec with NoIndexModelGeneratorsLike 
          |""".stripMargin
 
     val gasRemaining =
-      checkTxScript(chainIndex, tx, initialGas, worldState, prevOutputs, blockEnv, 0).rightValue
+      checkTxScript(chainIndex, tx, checked, worldState, prevOutputs, blockEnv, 0).rightValue
     initialGas is gasRemaining.addUnsafe(script.bytes.size + GasSchedule.callGas.value)
 
     val noScriptTx = tx.copy(unsigned = tx.unsigned.copy(scriptOpt = None))
     checkTxScript(
       chainIndex,
       noScriptTx,
-      initialGas,
+      checked,
       worldState,
       prevOutputs,
       blockEnv,
@@ -1415,7 +1416,7 @@ class TxValidationSpec extends AlephiumFlowSpec with NoIndexModelGeneratorsLike 
       checkTxScript(
         chainIndex,
         tx,
-        initialGas,
+        checked,
         worldState,
         prevOutputs,
         blockEnv,
@@ -1448,7 +1449,7 @@ class TxValidationSpec extends AlephiumFlowSpec with NoIndexModelGeneratorsLike 
       checkTxScript(
         chainIndex,
         tx,
-        initialGas,
+        checked,
         worldState,
         prevOutputs,
         blockEnv,
@@ -1505,7 +1506,7 @@ class TxValidationSpec extends AlephiumFlowSpec with NoIndexModelGeneratorsLike 
       checkTxScript(
         ChainIndex.unsafe(0, 1),
         tx,
-        initialGas,
+        checked,
         worldState,
         prevOutputs,
         blockEnv,

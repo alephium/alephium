@@ -147,7 +147,8 @@ object TxScriptEmulator {
             AVector.empty,
             AVector.empty,
             AVector.empty,
-            U256.Zero
+            U256.Zero,
+            AVector.empty
           )
         )
       )
